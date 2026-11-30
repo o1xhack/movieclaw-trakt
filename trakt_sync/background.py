@@ -337,7 +337,7 @@ class BackgroundImport:
                         episode,
                         when,
                         remote_id,
-                        "scrobble" if row.get("action") == "scrobble" else None,
+                        row["action"] if row.get("action") in {"scrobble", "watch"} else None,
                     ]
                     record_id = str(record_id)
                     if record_id in pending and pending[record_id] != record:
@@ -358,11 +358,15 @@ class BackgroundImport:
             async with self.e.locks[member]:
                 account = await self.account(member, generation)
                 owner, member_created_at = await self.verify_member(member)
-                pending_scrobbles = [
-                    job["scrobble_window"]
+                queue = [
+                    job
                     for job in (await self.e.ledger(member))["queue"]
-                    if job["generation"] == generation and job.get("scrobble_window")
+                    if job["generation"] == generation
                 ]
+                pending_scrobbles = [
+                    job["scrobble_window"] for job in queue if job.get("scrobble_window")
+                ]
+                pending_explicit = [job for job in queue if job.get("history_dispatched")]
                 batch, activity, done = [], [], set()
                 for unit, source_id, when, remote_id, action in candidates[start : start + 32]:
                     key = unit_key(unit)
@@ -382,6 +386,20 @@ class BackgroundImport:
                         # Wait for the outbound receipt before advancing the import checkpoint.
                         conflict = True
                         continue
+                    if action == "watch":
+                        if await self.e.resolve_explicit_history(
+                            member, account, remote_id, item, when
+                        ):
+                            done.add(remote_id)
+                            continue
+                        if any(
+                            matches(item, job["item"])
+                            and trakt_minute(when)
+                            == trakt_minute(job.get("history_at", job["occurred_at"]))
+                            for job in pending_explicit
+                        ):
+                            conflict = True
+                            continue
                     if any(
                         w["basis"] in {"playback", "state"}
                         and trakt_minute(when) == trakt_minute(w["watched_at"])

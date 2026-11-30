@@ -149,6 +149,54 @@ class Engine(ActivityLog, Recovery):
                 return True
         return False
 
+    def explicit_history_keys(self, account, item, watched_at):
+        owners = dict.fromkeys([account.get("user_uuid"), account["generation"]])
+        minute = trakt_minute(watched_at)
+        return [
+            key
+            for owner in owners
+            if owner
+            for key in self.unwatch_keys(
+                item, prefix="explicit_" + self.scrobble_key(owner, minute)
+            )
+        ]
+
+    async def remember_explicit_history(self, member, account, item, watched_at, result):
+        kind = "movies" if "movie" in item else "episodes"
+        added = result.get("added")
+        if isinstance(added, dict) and type(added.get(kind)) is int and added[kind] == 1:
+            # The write acknowledges a new watch but does not return its history ID.
+            for key in self.explicit_history_keys(account, item, watched_at):
+                if not await self.get(member, key):
+                    await self.set(member, key, {"item": item})
+
+    async def resolve_explicit_history(self, member, account, remote_id, item, watched_at):
+        keys = self.explicit_history_keys(account, item, watched_at)
+        for key in keys:
+            receipt = await self.get(member, key)
+            if not receipt or not matches(item, receipt["item"]):
+                continue
+            if "remote_id" not in receipt:
+                found, confirmed_id = await self.find_delivered_history(
+                    member,
+                    account,
+                    {"item": receipt["item"], "occurred_at": watched_at},
+                    proof_action="watch",
+                )
+                if not found or confirmed_id not in (None, remote_id):
+                    # The history view can lag the import scan or change between reads.
+                    raise TraktError(502)
+                if confirmed_id is not None:
+                    owner = account.get("user_uuid") or account["generation"]
+                    await self.set(member, self.scrobble_key(owner, confirmed_id), receipt["item"])
+                # Freeze an ambiguous receipt too. A later deletion must not turn
+                # the one remaining external play into an owned one.
+                receipt["remote_id"] = confirmed_id
+                for alias in self.explicit_history_keys(account, receipt["item"], watched_at):
+                    await self.set(member, alias, receipt)
+            return receipt["remote_id"] == remote_id
+        return False
+
     async def source_delivery(self, member, generation, item, source_ids, *, details=False):
         selected = None
         for source_id in self.source_ids(source_ids):
@@ -998,7 +1046,7 @@ class Engine(ActivityLog, Recovery):
         found, _ = await self.find_delivered_history(member, account, job)
         return found
 
-    async def find_delivered_history(self, member, account, job):
+    async def find_delivered_history(self, member, account, job, *, proof_action=None):
         when = trakt_minute(job.get("history_at", job["occurred_at"]))
         end = when
         window = job.get("scrobble_window")
@@ -1025,8 +1073,10 @@ class Engine(ActivityLog, Recovery):
                 },
             )
             for row in rows:
+                if proof_action and row.get("action") != proof_action:
+                    continue
                 if matches(job["item"], row) and when <= trakt_minute(row["watched_at"]) <= end:
-                    if not native_window:
+                    if not native_window and not proof_action:
                         return True, None
                     remote_id = row.get("id")
                     if found and (confirmed_id is None or remote_id != confirmed_id):
@@ -1034,7 +1084,11 @@ class Engine(ActivityLog, Recovery):
                         # cannot identify which of several matches was this scrobble.
                         return True, None
                     found = True
-                    if row.get("action") == "scrobble" and type(remote_id) is int and remote_id > 0:
+                    if (
+                        row.get("action") == (proof_action or "scrobble")
+                        and type(remote_id) is int
+                        and remote_id > 0
+                    ):
                         confirmed_id = remote_id
             if not rows or (getattr(rows, "page_count", 0) and page >= rows.page_count):
                 return found, confirmed_id
@@ -1048,6 +1102,29 @@ class Engine(ActivityLog, Recovery):
         await self.save_ledger(member, ledger)
         if not any(j["id"] == job["id"] for j in ledger["queue"]):
             raise DeliveryEvicted
+
+    async def explicit_stop(self, member, account, ledger, job):
+        async def mark_dispatched(dispatched):
+            if dispatched:
+                job["history_dispatched"] = True
+            else:
+                job.pop("history_dispatched", None)
+            await self.save_inflight(member, ledger, job)
+
+        try:
+            return await self.authorized(
+                member,
+                account,
+                "POST",
+                job["path"],
+                job["body"],
+                before_send=lambda: mark_dispatched(True),
+                after_rejection=lambda: mark_dispatched(False),
+            )
+        except TraktError as exc:
+            if not exc.uncertain:
+                job.pop("history_dispatched", None)
+            raise
 
     async def native_stop(self, member, account, ledger, job):
         async def after_rejection():
@@ -1346,8 +1423,12 @@ class Engine(ActivityLog, Recovery):
                                 if job.get("export_collision")
                                 else "already_synced"
                             }
+                            if job.get("history_dispatched") and not job.get("scrobble_window"):
+                                _, recovered_id = await self.find_delivered_history(
+                                    member, account, job, proof_action="watch"
+                                )
                             if recovered_id is not None:
-                                result["scrobble_history_id"] = recovered_id
+                                result["history_id"] = recovered_id
                         else:
                             live = self.watching_for(ledger, job["key"])
                             if job.get("clear_watching") and not late and live:
@@ -1377,14 +1458,7 @@ class Engine(ActivityLog, Recovery):
                             job["body"] = history_body(
                                 job["item"], job.get("history_at", job["occurred_at"])
                             )
-                            await self.save_inflight(member, ledger, job)
-                            result = await self.authorized(
-                                member,
-                                account,
-                                "POST",
-                                "/sync/history",
-                                job["body"],
-                            )
+                            result = await self.explicit_stop(member, account, ledger, job)
                     elif finished and job["path"] == "/scrobble/stop":
                         result = await self.native_stop(member, account, ledger, job)
                     elif job["path"] == "/scrobble/start":
@@ -1468,11 +1542,19 @@ class Engine(ActivityLog, Recovery):
                 remote_id = (
                     result.get("id")
                     if job["path"] == "/scrobble/stop" and result.get("action") == "scrobble"
-                    else result.get("scrobble_history_id")
+                    else result.get("history_id")
                 )
                 if type(remote_id) is int and remote_id > 0:
                     owner = account.get("user_uuid") or account["generation"]
                     await self.set(member, self.scrobble_key(owner, remote_id), job["item"])
+                if job["path"] == "/sync/history" and remote_id is None:
+                    await self.remember_explicit_history(
+                        member,
+                        account,
+                        job["item"],
+                        job.get("history_at", job["occurred_at"]),
+                        result,
+                    )
                 watched_at = job["occurred_at"]
                 if delivered and delivered.get("export"):
                     watched_at = max(watched_at, delivered["export"]["watched_at"], key=timestamp)
