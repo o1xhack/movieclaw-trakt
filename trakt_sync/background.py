@@ -366,7 +366,9 @@ class BackgroundImport:
                 pending_scrobbles = [
                     job["scrobble_window"] for job in queue if job.get("scrobble_window")
                 ]
-                pending_explicit = [job for job in queue if job.get("history_dispatched")]
+                pending_explicit = [
+                    job["history_dispatch"] for job in queue if job.get("history_dispatch")
+                ]
                 batch, activity, done = [], [], set()
                 for unit, source_id, when, remote_id, action in candidates[start : start + 32]:
                     key = unit_key(unit)
@@ -386,21 +388,22 @@ class BackgroundImport:
                         # Wait for the outbound receipt before advancing the import checkpoint.
                         conflict = True
                         continue
+                    explicit = None
                     if action == "watch":
-                        if await self.e.resolve_explicit_history(
+                        explicit = await self.e.resolve_explicit_history(
                             member, account, remote_id, item, when
-                        ):
+                        )
+                        if explicit:
                             done.add(remote_id)
                             continue
                         if any(
-                            matches(item, job["item"])
-                            and trakt_minute(when)
-                            == trakt_minute(job.get("history_at", job["occurred_at"]))
-                            for job in pending_explicit
+                            matches(item, attempt["item"])
+                            and trakt_minute(when) == attempt["minute"]
+                            for attempt in pending_explicit
                         ):
                             conflict = True
                             continue
-                    if any(
+                    if explicit is None and any(
                         w["basis"] in {"playback", "state"}
                         and trakt_minute(when) == trakt_minute(w["watched_at"])
                         for w in unit["watches"]

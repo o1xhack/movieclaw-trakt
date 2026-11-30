@@ -468,14 +468,15 @@ async def test_outbound_native_id_skips_cross_minute_echo_but_keeps_rewatch(harn
 
 
 @pytest.mark.parametrize("media_kind", ["movie", "tv"])
-@pytest.mark.parametrize("mode", ["acknowledged", "lost_response", "ambiguous"])
+@pytest.mark.parametrize("mode", ["acknowledged", "lost_response", "delayed_read", "ambiguous"])
 async def test_explicit_history_identifies_only_its_own_viewing(harness, media_kind, mode):
     outbound_at = "2026-01-01T11:00:58Z"
     watched_at = "2026-01-01T11:00:00Z"
-    playback_end = "2026-01-01T11:01:13Z"
+    playback_end = "2026-01-01T11:00:59Z" if mode == "ambiguous" else "2026-01-01T11:01:13Z"
     rewatch_at = "2026-01-02T11:00:00Z"
     kind = "movies" if media_kind == "movie" else "episodes"
     rows = []
+    delayed = mode == "delayed_read"
 
     def history_row(record_id, when, action="watch"):
         row = (
@@ -490,6 +491,7 @@ async def test_explicit_history_identifies_only_its_own_viewing(harness, media_k
         return {**row, "action": action}
 
     def trakt(request):
+        nonlocal delayed
         if request.url.path == "/sync/history" and request.method == "POST":
             assert not rows
             rows.append(history_row(123, watched_at))
@@ -501,6 +503,9 @@ async def test_explicit_history_identifies_only_its_own_viewing(harness, media_k
         if request.url.path == "/sync/last_activities":
             return httpx.Response(200, json={kind: {"watched_at": rows[-1]["watched_at"]}})
         if request.url.path == f"/sync/history/{kind}":
+            if delayed and rows and request.url.params.get("start_at"):
+                delayed = False
+                return httpx.Response(503)
             return httpx.Response(200, json=rows, headers={"X-Pagination-Page-Count": "1"})
         return None
 
@@ -534,6 +539,10 @@ async def test_explicit_history_identifies_only_its_own_viewing(harness, media_k
         assert not host.records
         await engine.drain(0)
     assert sum(r.method == "POST" for r in requests) == 1
+    if mode == "delayed_read":
+        clock[0] += 120
+        await worker.process(0)
+        assert not host.records
     clock[0] = timestamp("2026-01-03T00:00:00Z")
     rows.append(history_row(125, rewatch_at))
     worker.request(0)
@@ -544,6 +553,46 @@ async def test_explicit_history_identifies_only_its_own_viewing(harness, media_k
     assert await engine.outbound_scrobble(
         0, account, 123, identity({"media": unit["media"], "unit": unit})
     ) == (mode != "ambiguous")
+
+
+async def test_interrupted_explicit_write_cannot_claim_a_corrected_movie(harness, event):
+    when = "2026-01-01T11:00:00Z"
+    remote_id = 321
+    rows = []
+
+    def trakt(request):
+        if request.method == "POST":
+            rows.append(
+                {
+                    "id": remote_id,
+                    "action": "watch",
+                    "watched_at": when,
+                    "movie": {"ids": {"tmdb": 22}},
+                }
+            )
+            raise httpx.ReadError("fixture", request=request)
+        if request.url.path == "/sync/history/movies":
+            return httpx.Response(200, json=rows, headers={"X-Pagination-Page-Count": "1"})
+        return None
+
+    engine, _, clock, requests = await harness(trakt, report_watching=False)
+    clock[0] = timestamp(when)
+    await engine.accept("completed", event, "explicit", when)
+    await engine.drain(0)
+
+    new_item = {"movie": {"ids": {"tmdb": 22}}}
+
+    async def correct_metadata(job):
+        job["item"] = new_item
+
+    engine.refresh_job = correct_metadata
+    clock[0] += 70
+    await engine.drain(0)
+    assert sum(req.method == "POST" for req in requests) == 1
+    assert not await engine.outbound_scrobble(
+        0, await engine.get(0, "account"), remote_id, new_item
+    )
+    assert not (await engine.ledger(0))["queue"]
 
 
 async def test_lost_scrobble_does_not_exclude_any_ambiguous_history_ids(harness):

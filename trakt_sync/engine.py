@@ -161,41 +161,64 @@ class Engine(ActivityLog, Recovery):
             )
         ]
 
+    async def save_explicit_receipt(self, member, account, item, watched_at, receipt):
+        for key in self.explicit_history_keys(account, item, watched_at):
+            await self.set(member, key, receipt)
+
     async def remember_explicit_history(self, member, account, item, watched_at, result):
         kind = "movies" if "movie" in item else "episodes"
         added = result.get("added")
-        if isinstance(added, dict) and type(added.get(kind)) is int and added[kind] == 1:
-            # The write acknowledges a new watch but does not return its history ID.
-            for key in self.explicit_history_keys(account, item, watched_at):
-                if not await self.get(member, key):
-                    await self.set(member, key, {"item": item})
+        if not isinstance(added, dict) or type(added.get(kind)) is not int or added[kind] != 1:
+            return
+        # Trakt acknowledges adding one record without returning its history ID.
+        # Resolve as soon as possible, before a later delete or backdated watch can
+        # change which records occupy this minute.
+        receipt = {"item": item, "expires_at": self.clock() + 3600}
+        await self.save_explicit_receipt(member, account, item, watched_at, receipt)
+        try:
+            found, remote_id = await self.find_delivered_history(
+                member, account, {"item": item, "occurred_at": watched_at}, proof_action="watch"
+            )
+        except TraktError:
+            # This read cannot turn a successful write into a retryable write.
+            return
+        if found:
+            await self.finish_explicit_receipt(member, account, watched_at, receipt, remote_id)
+
+    async def finish_explicit_receipt(self, member, account, watched_at, receipt, remote_id):
+        item = receipt["item"]
+        if remote_id is not None:
+            await self.remember_outbound_history(member, account, remote_id, item)
+        # Freeze ambiguity too. Deleting one of several records cannot establish ownership.
+        await self.save_explicit_receipt(
+            member, account, item, watched_at, {"item": item, "remote_id": remote_id}
+        )
 
     async def resolve_explicit_history(self, member, account, remote_id, item, watched_at):
-        keys = self.explicit_history_keys(account, item, watched_at)
-        for key in keys:
+        for key in self.explicit_history_keys(account, item, watched_at):
             receipt = await self.get(member, key)
             if not receipt or not matches(item, receipt["item"]):
                 continue
-            if "remote_id" not in receipt:
-                found, confirmed_id = await self.find_delivered_history(
-                    member,
-                    account,
-                    {"item": receipt["item"], "occurred_at": watched_at},
-                    proof_action="watch",
-                )
-                if not found or confirmed_id not in (None, remote_id):
-                    # The history view can lag the import scan or change between reads.
-                    raise TraktError(502)
-                if confirmed_id is not None:
-                    owner = account.get("user_uuid") or account["generation"]
-                    await self.set(member, self.scrobble_key(owner, confirmed_id), receipt["item"])
-                # Freeze an ambiguous receipt too. A later deletion must not turn
-                # the one remaining external play into an owned one.
-                receipt["remote_id"] = confirmed_id
-                for alias in self.explicit_history_keys(account, receipt["item"], watched_at):
-                    await self.set(member, alias, receipt)
-            return receipt["remote_id"] == remote_id
-        return False
+            if "remote_id" in receipt:
+                return receipt["remote_id"] == remote_id
+            if receipt.get("expires_at", 0) <= self.clock():
+                continue
+            found, confirmed_id = await self.find_delivered_history(
+                member,
+                account,
+                {"item": receipt["item"], "occurred_at": watched_at},
+                proof_action="watch",
+            )
+            if not found or confirmed_id not in (None, remote_id):
+                # The history view can lag the import scan or change between reads.
+                raise TraktError(502)
+            await self.finish_explicit_receipt(member, account, watched_at, receipt, confirmed_id)
+            return confirmed_id == remote_id
+        return None
+
+    async def remember_outbound_history(self, member, account, remote_id, item):
+        owner = account.get("user_uuid") or account["generation"]
+        await self.set(member, self.scrobble_key(owner, remote_id), item)
 
     async def source_delivery(self, member, generation, item, source_ids, *, details=False):
         selected = None
@@ -1072,6 +1095,8 @@ class Engine(ActivityLog, Recovery):
                     "page": page,
                 },
             )
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise TraktError(502)
             for row in rows:
                 if proof_action and row.get("action") != proof_action:
                     continue
@@ -1106,9 +1131,12 @@ class Engine(ActivityLog, Recovery):
     async def explicit_stop(self, member, account, ledger, job):
         async def mark_dispatched(dispatched):
             if dispatched:
-                job["history_dispatched"] = True
+                job["history_dispatch"] = {
+                    "item": copy.deepcopy(job["item"]),
+                    "minute": trakt_minute(job.get("history_at", job["occurred_at"])),
+                }
             else:
-                job.pop("history_dispatched", None)
+                job.pop("history_dispatch", None)
             await self.save_inflight(member, ledger, job)
 
         try:
@@ -1123,7 +1151,7 @@ class Engine(ActivityLog, Recovery):
             )
         except TraktError as exc:
             if not exc.uncertain:
-                job.pop("history_dispatched", None)
+                job.pop("history_dispatch", None)
             raise
 
     async def native_stop(self, member, account, ledger, job):
@@ -1423,7 +1451,10 @@ class Engine(ActivityLog, Recovery):
                                 if job.get("export_collision")
                                 else "already_synced"
                             }
-                            if job.get("history_dispatched") and not job.get("scrobble_window"):
+                            if job.get("history_dispatch") == {
+                                "item": job["item"],
+                                "minute": trakt_minute(job.get("history_at", job["occurred_at"])),
+                            }:
                                 _, recovered_id = await self.find_delivered_history(
                                     member, account, job, proof_action="watch"
                                 )
@@ -1545,9 +1576,8 @@ class Engine(ActivityLog, Recovery):
                     else result.get("history_id")
                 )
                 if type(remote_id) is int and remote_id > 0:
-                    owner = account.get("user_uuid") or account["generation"]
-                    await self.set(member, self.scrobble_key(owner, remote_id), job["item"])
-                if job["path"] == "/sync/history" and remote_id is None:
+                    await self.remember_outbound_history(member, account, remote_id, job["item"])
+                elif job["path"] == "/sync/history":
                     await self.remember_explicit_history(
                         member,
                         account,
