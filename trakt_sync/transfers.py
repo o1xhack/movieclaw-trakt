@@ -554,7 +554,8 @@ class Transfers:
                 row["watched_at"],
                 row["remote_action"],
             ):
-                row.update(state="skipped", reason="已确认由 MovieClaw 发出")
+                await self.receipt(task, row, write=True)
+                row.update(state="sent", reason="已确认由 MovieClaw 发出")
                 return
             version = await self.store.get(
                 "version_" + unit_key(row),

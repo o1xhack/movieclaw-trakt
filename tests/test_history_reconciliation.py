@@ -190,7 +190,8 @@ async def test_manual_confirm_rechecks_ownership_after_preview(harness):
         task = await flow.step(task["id"], 0)
         if task["state"] not in {"running", "scanning"}:
             break
-    assert task["skipped"] == 1 and not ops.writes
+    assert task["state"] == "complete" and task["done"] == 1 and not ops.writes
+    assert await engine.get(0, "import_stamp")
 
 
 @pytest.mark.parametrize("source", ["mark_watched", "history_export"])
