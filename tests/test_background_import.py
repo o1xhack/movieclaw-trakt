@@ -460,11 +460,12 @@ async def test_outbound_native_id_skips_cross_minute_echo_but_keeps_rewatch(harn
     account = await engine.get(0, "account")
     assert await engine.outbound_scrobble(
         0, account, 123, identity({"media": unit["media"], "unit": unit})
-    )
+    ) is (not lost_response)
     clock[0] = timestamp("2026-01-03T00:00:00Z")
     rows.append({**episode(124, 1, rewatch_at), "action": "scrobble"})
     await worker.process(0)
-    assert [r["watched_at"] for r in host.records.values()] == [rewatch_at]
+    expected = [rewatch_at, echoed_at] if lost_response else [rewatch_at]
+    assert [r["watched_at"] for r in host.records.values()] == expected
 
 
 @pytest.mark.parametrize("media_kind", ["movie", "tv"])
@@ -547,12 +548,16 @@ async def test_explicit_history_identifies_only_its_own_viewing(harness, media_k
     rows.append(history_row(125, rewatch_at))
     worker.request(0)
     await worker.process(0)
-    expected = [rewatch_at, watched_at, watched_at] if mode == "ambiguous" else [rewatch_at]
+    expected = [rewatch_at]
+    if mode in {"ambiguous", "lost_response"}:
+        expected.append(watched_at)
+    if mode == "ambiguous":
+        expected.append(watched_at)
     assert [row["watched_at"] for row in host.records.values()] == expected
     account = await engine.get(0, "account")
     assert await engine.outbound_scrobble(
         0, account, 123, identity({"media": unit["media"], "unit": unit})
-    ) == (mode != "ambiguous")
+    ) == (mode not in {"ambiguous", "lost_response"})
 
 
 async def test_interrupted_explicit_write_cannot_claim_a_corrected_movie(harness, event):
@@ -624,7 +629,7 @@ async def test_lost_scrobble_does_not_exclude_any_ambiguous_history_ids(harness)
         },
     )
     assert found and received_id is None
-    assert len(requests) == 2
+    assert len(requests) == 1
 
 
 async def test_stale_binding_requires_new_consent_after_reconnection(harness):
