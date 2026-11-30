@@ -210,7 +210,6 @@ class Actions:
                             item(row),
                             row["watched_at"],
                             result,
-                            defer_lookup=True,
                         )
                     await self.e.remember_watch(
                         task["member_id"],

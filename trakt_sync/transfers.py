@@ -658,7 +658,6 @@ class Transfers:
                     item(row),
                     row["watched_at"],
                     result,
-                    defer_lookup=True,
                 )
             await self.store.set(
                 minute_key(row), fingerprint("export", row), scope=self.scope(task)

@@ -195,7 +195,10 @@ async def test_manual_confirm_rechecks_ownership_after_preview(harness):
 
 
 @pytest.mark.parametrize("source", ["mark_watched", "history_export"])
-async def test_confirmed_manual_writes_share_the_background_echo_receipt(harness, event, source):
+@pytest.mark.parametrize("replace_remote", [False, True], ids=["unchanged", "replaced"])
+async def test_confirmed_manual_writes_share_the_background_echo_receipt(
+    harness, event, source, replace_remote
+):
     rows = []
     when = "2020-01-01T00:00:00Z"
 
@@ -222,12 +225,15 @@ async def test_confirmed_manual_writes_share_the_background_echo_receipt(harness
         await flow.confirm(0, task["id"], task["preview_token"])
         await drive(flow, task, "complete", clock)
     assert len(rows) == 1
-    local["watches"][0]["watched_at"] = "2020-01-01T00:02:00Z"
+    account = await engine.get(0, "account")
+    target = identity({"media": local["media"]})
+    assert await engine.outbound_scrobble(0, account, 38, target)
+    if replace_remote:
+        rows[:] = [{**rows[0], "id": 39}]
+    local["watches"][0]["watched_at"] = when
     host = Host([local])
     worker = BackgroundImport(engine, host)
     await opt_in(engine, worker)
     await worker.process(0)
-    assert not host.records
-    assert await engine.outbound_scrobble(
-        0, await engine.get(0, "account"), 38, identity({"media": local["media"]})
-    )
+    assert len(host.records) == int(replace_remote)
+    assert not await engine.outbound_scrobble(0, await engine.get(0, "account"), 39, target)

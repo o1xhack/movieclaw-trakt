@@ -165,9 +165,7 @@ class Engine(ActivityLog, Recovery):
         for key in self.explicit_history_keys(account, item, watched_at):
             await self.set(member, key, receipt)
 
-    async def remember_explicit_history(
-        self, member, account, item, watched_at, result, *, defer_lookup=False
-    ):
+    async def remember_explicit_history(self, member, account, item, watched_at, result):
         kind = "movies" if "movie" in item else "episodes"
         added = result.get("added")
         if not isinstance(added, dict) or type(added.get(kind)) is not int or added[kind] != 1:
@@ -177,8 +175,6 @@ class Engine(ActivityLog, Recovery):
         # change which records occupy this minute.
         receipt = {"item": item}
         await self.save_explicit_receipt(member, account, item, watched_at, receipt)
-        if defer_lookup:
-            return 0
         try:
             found, remote_id = await self.find_delivered_history(
                 member, account, {"item": item, "occurred_at": watched_at}, proof_action="watch"
