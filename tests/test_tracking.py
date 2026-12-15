@@ -41,8 +41,9 @@ async def test_start_stop_completed_duplicate_is_one_scrobble(harness, event):
     await e.accept("started", {**event, "position_ms": 0}, "start", iso_time(clock[0]))
     await e.drain(0)
     clock[0] += 100
+    finished = {**event, "completed": True}
     for kind, key in [("stopped", "stop"), ("completed", "done"), ("stopped", "stop")]:
-        await e.accept(kind, event, key, iso_time(clock[0]))
+        await e.accept(kind, finished, key, iso_time(clock[0]))
     await e.drain(0)
     await e.drain(0)
     assert [r.url.path for r in requests] == ["/scrobble/start", "/scrobble/stop"]
@@ -922,7 +923,7 @@ async def test_turning_watching_off_cancels_queued_start_and_clears_owned_status
         "/users/me/watching",
         "/scrobble/pause",
     ]
-    assert json.loads(requests[-1].content)["progress"] == 90
+    assert json.loads(requests[-1].content)["progress"] == 79.9
     clock[0] += 20
     await engine.accept("completed", other, "complete", iso_time(clock[0]))
     await engine.drain(0)
@@ -1021,3 +1022,65 @@ async def test_watching_upgrade_recovers_other_members_if_one_ledger_write_fails
     await engine.initialize()
     assert (await engine.ledger(0))["watching_cleanups"]
     assert await store.get("watching-opt-in-v1") is True
+
+
+@pytest.mark.parametrize("report_watching", [True, False])
+@pytest.mark.parametrize("path", ["live", "late_retry", "inferred"])
+@pytest.mark.parametrize("kind", ["movie", "episode"])
+async def test_only_movieclaw_completion_marks_watched(harness, event, kind, path, report_watching):
+    # 2026-12-15: MovieClaw stopped at 83.9% without completing it, and Trakt still got a watch.
+    engine, _, clock, requests = await harness(
+        lambda r: httpx.Response(204) if r.url.path == "/users/me/watching" else None,
+        report_watching=report_watching,
+    )
+    if kind == "episode":
+        event = {**event, "media": {"id": 9, "kind": "tv", "tmdb_id": 33}}
+        event["unit"] = {"season": 2, "episode": 1}
+    event = {**event, "duration_ms": 7_547_000}
+    stopped_at = 6_332_200
+    if path == "live":
+        await engine.accept(
+            "started", {**event, "position_ms": 5_988_657}, "start", iso_time(clock[0])
+        )
+        await engine.drain(0)
+    elif path == "inferred":
+        for index, position in enumerate((6_272_200, 6_302_200, stopped_at)):
+            clock[0] += 30
+            await engine.accept(
+                "progress", {**event, "position_ms": position}, f"tick-{index}", iso_time(clock[0])
+            )
+            await engine.drain(0)
+    stop_time = iso_time(clock[0])
+    if path == "late_retry":
+        clock[0] += 600  # durable redelivery after the five-minute live window
+    await engine.accept(
+        "stopped", {**event, "position_ms": stopped_at, "completed": False}, "stop", stop_time
+    )
+    for _ in range(3):
+        await engine.drain(0)
+
+    posts = [r for r in requests if r.method == "POST"]
+    assert "/sync/history" not in [r.url.path for r in posts]
+    assert all(json.loads(r.content).get("progress", 0) < 80 for r in posts)
+    assert [r["category"] for r in (await engine.activity(0))["records"]] in ([], ["playback"])
+
+    # The member resumes and MovieClaw's own rule (percentage or credits) completes it.
+    requests.clear()
+    clock[0] += 60
+    await engine.accept(
+        "started", {**event, "position_ms": stopped_at}, "resume", iso_time(clock[0])
+    )
+    await engine.drain(0)
+    clock[0] += 1200
+    finished = {**event, "position_ms": 0, "completed": True}
+    await engine.accept("stopped", finished, "finish-stop", iso_time(clock[0]))
+    await engine.accept("completed", finished, "finish", iso_time(clock[0]))
+    for _ in range(3):
+        await engine.drain(0)
+    writes = [
+        (r.url.path, json.loads(r.content).get("progress"))
+        for r in requests
+        if r.method == "POST" and r.url.path != "/scrobble/start"
+    ]
+    assert writes == ([("/scrobble/stop", 100)] if report_watching else [("/sync/history", None)])
+    assert (await engine.activity(0))["records"][0]["category"] == "watched"
