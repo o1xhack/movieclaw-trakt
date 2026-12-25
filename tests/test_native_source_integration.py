@@ -3,7 +3,7 @@
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -228,6 +228,158 @@ def test_real_native_source_receipt_survives_later_stop_and_export(host, monkeyp
                 result = await drive_actions(actions, 0, removal["id"], "complete")
                 assert result["skipped"] == 1 and not removals
                 assert len(service.rows["movies"]) == 1
+            finally:
+                for fn in cleanup:
+                    fn()
+        durable_events.reset_subscribed()
+
+    c.portal.call(scenario)
+
+
+def test_real_rewatch_of_an_imported_title_is_sent_once(host, monkeypatch):
+    # 2026-12-25: old Trakt viewings were imported first, so MovieClaw already had the title as
+    # watched and its next complete viewing carried no completion.
+    from movieclaw_api.services import durable_events
+    from movieclaw_api.services.host_ops import HostOps
+    from movieclaw_api.settings import PlaybackPolicySetting, get_setting_store
+    from movieclaw_db.engine import get_database
+    from movieclaw_db.models import DomainEvent, EventConsumer
+    from sqlalchemy import select
+
+    app, c, login, root = host
+    login(0)
+    item_id = c.portal.call(seed, root / "source-media")
+    clock = [datetime(2020, 1, 1, 12, 0)]
+    for module in (
+        "movieclaw_api.services.playback.watch",
+        "movieclaw_playback.state",
+        "movieclaw_api.services.playback_sync",
+        "movieclaw_db.models",
+    ):
+        monkeypatch.setattr(module + ".utcnow", lambda: clock[0])
+    custom_rule = "played_threshold_percent" in PlaybackPolicySetting.model_fields
+
+    def now():
+        return clock[0].replace(tzinfo=timezone.utc).timestamp()
+
+    async def scenario():
+        names = [f"playback.{kind}" for kind in ("started", "stopped", "completed")]
+        async with get_database().session() as s:
+            s.add_all(
+                EventConsumer(consumer_id=f"fixture:{name}", event_name=name, event_names=[name])
+                for name in names
+            )
+            await s.commit()
+        durable_events.reset_subscribed()
+        if custom_rule:
+            await get_setting_store().set(PlaybackPolicySetting(played_threshold_percent=95))
+        service, cleanup, seen = MinuteService(), [], set()
+        grants = ("playback.sync.catalog", "playback.sync.import")
+        async with (
+            httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://fixture") as web,
+            httpx.AsyncClient(transport=httpx.MockTransport(service)) as remote,
+        ):
+            ops = HostOps(app)
+            ops.configure("fixture-source", grants=list(grants))
+            gateway = await ops.client(
+                SimpleNamespace(
+                    entry_id="fixture-source",
+                    third_party=True,
+                    permissions=grants,
+                    effect=lambda fn, **kw: cleanup.append(fn),
+                )
+            )
+
+            async def catalog(query):
+                # The gateway uses its own grant, not the HTTP fixture's login override.
+                override = dict(app.dependency_overrides)
+                app.dependency_overrides.clear()
+                try:
+                    return await gateway.call("playback.sync.catalog", query)
+                finally:
+                    app.dependency_overrides.update(override)
+
+            engine = Engine(
+                Store(),
+                TraktClient("fixture-client", "", remote),
+                Health(),
+                logging.getLogger("rewatch"),
+                clock=now,
+                catalog=catalog,
+            )
+            account = {
+                "access_token": "fixture",
+                "refresh_token": "fixture-r",
+                "expires_at": now() + 10**7,
+                "generation": "rewatch-binding",
+                "client_id": "fixture-client",
+            }
+            await engine.set(0, "account", account, secret=True)
+
+            async def watch(until, *, via=None):
+                """Play to a position in seconds, then stop and deliver every new event."""
+                via = until // 2 if via is None else via
+                clock[0] += timedelta(hours=4)
+                for event, position in (("start", 0), ("progress", via), ("stop", until)):
+                    clock[0] += timedelta(seconds=max(via, until - via) if event != "start" else 1)
+                    r = await web.post(
+                        "/api/v1/playback/progress",
+                        json={
+                            "media_item_id": item_id,
+                            "event": event,
+                            "position_ms": position * 1000,
+                            "device_id": "fixture-source",
+                        },
+                    )
+                    assert r.status_code == 200, r.text
+                async with get_database().session() as s:
+                    rows = (
+                        await s.execute(select(DomainEvent).order_by(DomainEvent.seq))
+                    ).scalars()
+                    events = [r for r in rows if r.name in names and r.id not in seen]
+                for row in events * 2:  # At-least-once delivery.
+                    seen.add(row.id)
+                    kind = row.name.split(".")[1]
+                    await engine.accept(
+                        kind, row.payload, row.id, row.occurred_at.isoformat() + "Z"
+                    )
+                    await engine.drain(0)
+                clock[0] += timedelta(seconds=5)
+                await engine.drain(0)
+                return [row.name for row in events], len(service.posts)
+
+            try:
+                app_overrides = dict(app.dependency_overrides)
+                app.dependency_overrides.clear()
+                imported = await gateway.call(
+                    "playback.sync.import",
+                    {
+                        "member_id": 0,
+                        "records": [
+                            {
+                                "media_item_id": item_id,
+                                "kind": "movie",
+                                "tmdb_id": 11,
+                                "season": 0,
+                                "episode": 0,
+                                "source_id": "fixture-2018",
+                                "watched_at": "2018-12-23T06:46:00Z",
+                                "expected_updated_at": None,
+                            }
+                        ],
+                    },
+                )
+                app.dependency_overrides.update(app_overrides)
+                assert imported["outcomes"][0]["status"] == "applied"
+                only_stop = ["playback.started", "playback.stopped"]
+                assert await watch(600) == (only_stop, 1)
+                assert await watch(300) == (only_stop, 1)
+                assert await watch(20) == (only_stop, 1)
+                if custom_rule:
+                    assert await watch(558) == (only_stop, 1)  # 93% under a 95% rule
+                    # 93%, then back to the start before stopping: the host logs where it ended.
+                    assert await watch(5, via=558) == (only_stop, 1)
+                assert await watch(590) == (only_stop, 2)
             finally:
                 for fn in cleanup:
                     fn()
