@@ -36,7 +36,7 @@ Trakt 的续播进度、评分和收藏都不会导入 MovieClaw。
 | --- | --- | --- |
 | 第一次看完 | `playback.completed`，或 `playback.stopped` 带 `completed: true` | 记已看 |
 | 重看看完 | **没有完成信号。** 只有普通的 `playback.stopped`：`completed: false`、`played: true`、`position_ms: 0` | 查 MovieClaw 观看目录，确认后记已看 |
-| 重看看完，但没收到停止事件 | 进度事件的 `position_ms` 从大于 0 变成 0，之后没有动静 | 6 分钟后查目录；查不到就每 30 分钟再查，满 3 小时放弃 |
+| 重看看完，但没收到停止事件 | 进度事件的 `position_ms` 从大于 0 变成 0，之后没有动静 | 6 分钟后查目录，并要求续播点仍是 0；查不到就每 30 分钟再查，满 3 小时放弃。进度又往前走，说明只是拖回开头，作废 |
 | 没看完 | `position_ms` 大于 0 | 不记已看 |
 
 ### 重看为什么要两个条件
@@ -85,8 +85,8 @@ MovieClaw 只在「未看变成已看」的那一刻发完成信号。已经是�
 | 换设备续播算一次 | `test_rewatch_resumed_on_another_device_is_one_viewing` |
 | 中途停下的进度还在排队时看完，仍记一条 | `test_queued_partial_stop_does_not_hide_the_finish_of_the_same_viewing` |
 | 延迟重投保留原时间 | `test_late_rewatch_stop_without_a_start_keeps_its_time`、`test_old_event_preserves_actual_watched_at` |
-| 没收到停止事件 | `test_rewatch_without_a_stop_follows_the_catalog` |
-| 目录读不到时不阻塞、不丢失 | `test_catalog_outage_does_not_block_events_or_lose_the_rewatch` |
+| 没收到停止事件 | `test_rewatch_without_a_stop_follows_the_catalog`、`test_going_back_to_the_start_then_stopping_early_is_not_recorded` |
+| 目录读不到时不阻塞、不丢失 | `test_catalog_outage_does_not_block_events_or_lose_the_rewatch`、`test_outage_recovery_ignores_a_new_viewing_already_in_progress` |
 | 播放途中手动标记已看，不重复记 | `test_marking_watched_during_the_viewing_is_not_counted_again` |
 | 没收到开始事件 | `test_movement_without_an_initial_start_opens_a_single_scrobble`、`test_missing_start_recovers_after_an_abandoned_title_or_same_title_stop` |
 | 中途停下和续播 | `test_pause_stop_below_threshold_does_not_create_history` |

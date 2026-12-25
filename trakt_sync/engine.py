@@ -878,7 +878,10 @@ class Engine(ActivityLog, Recovery):
             and (
                 set(source_ids) & set(watch["source_ids"])
                 if source_ids
-                else timestamp(watch["watched_at"]) >= since
+                # Without the viewing's own stop, the position must still be cleared.
+                else row["played"]
+                and row["position_ms"] == 0
+                and timestamp(watch["watched_at"]) >= since
             )
         ]
 
@@ -927,6 +930,7 @@ class Engine(ActivityLog, Recovery):
                 "file_id": event.get("file_id"),
                 "client": {"device_id": (event.get("client") or {}).get("device_id")},
             },
+            "source_ids": self.source_ids(event.get("watch_source_ids")),
             "at": at,
             "next_at": self.clock() + REWATCH_SETTLE,
         }
@@ -940,7 +944,9 @@ class Engine(ActivityLog, Recovery):
             event = check["event"]
             try:
                 # The viewing log is stamped moments before its event.
-                watches = await self.finished_viewings(event, since=check["at"] - 5)
+                watches = await self.finished_viewings(
+                    event, source_ids=check["source_ids"], since=check["at"] - 5
+                )
             except (OpsError, OSError):
                 watches = []
             for watch in watches:
@@ -1000,6 +1006,16 @@ class Engine(ActivityLog, Recovery):
             completed = kind == "completed" or (
                 kind == "stopped" and event.get("completed") is True
             )
+            pending = ledger.get("rewatches", {}).get(key)
+            if (
+                pending
+                and not pending["source_ids"]
+                and (event.get("position_ms") or 0) > 0
+                and at >= pending["at"]
+            ):
+                # Playback moved on, so the cleared position was a seek back to the start.
+                pending = None
+                ledger["rewatches"].pop(key)
             if kind == "stopped" and item and not completed:
                 try:
                     completed = await self.finished_rewatch(
@@ -1067,10 +1083,10 @@ class Engine(ActivityLog, Recovery):
                     if elapsed < 0:
                         return
                     if self.catalog and event.get("played") is True and position == 0:
-                        if state.get("sample_position", 0) > 0:
+                        if pending:
+                            pending["next_at"] = self.clock() + REWATCH_SETTLE
+                        elif state.get("sample_position", 0) > 0:
                             self.check_rewatch_later(ledger, key, event, at)
-                        elif key in ledger.get("rewatches", {}):
-                            ledger["rewatches"][key]["next_at"] = self.clock() + REWATCH_SETTLE
                     state.update(sample_at=at, sample_position=position)
                     if live.get("key") == key:
                         live["progress"] = rate

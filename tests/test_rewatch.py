@@ -15,6 +15,7 @@ class Catalog:
 
     def __init__(self):
         self.watches, self.calls, self.down = {}, 0, False
+        self.position = 0
 
     def finish(self, event, when, *source_ids):
         unit = event["unit"] or {"season": 0, "episode": 0}
@@ -40,6 +41,8 @@ class Catalog:
                     "media": {"id": key[0]},
                     "season": key[1],
                     "episode": key[2],
+                    "played": True,
+                    "position_ms": self.position,
                     "watches": self.watches[key],
                 }
                 for key in found
@@ -279,3 +282,41 @@ async def test_queued_partial_stop_does_not_hide_the_finish_of_the_same_viewing(
     await engine.accept("stopped", done, "done", when)
     await deliver(engine, store, clock)
     assert len(watched(requests)) == 1
+
+
+@pytest.mark.parametrize("device", ["fixture-device", "phone"])
+async def test_going_back_to_the_start_then_stopping_early_is_not_recorded(rewatch, device):
+    engine, store, clock, requests, event = await rewatch()
+    await engine.accept("started", {**event, "position_ms": 0}, "start", tick(clock, 1))
+    for n, position in enumerate((3_000_000, 0)):
+        await engine.accept(
+            "progress", {**event, "position_ms": position}, f"p{n}", tick(clock, 30)
+        )
+    # Played on to 92% under a 95% rule: the catalog lists it, but the position is kept.
+    later = {**event, "client": {"device_id": device}, "position_ms": 5_680_000}
+    when = tick(clock, 200)
+    engine.catalog.finish(event, when, "playback:1")
+    engine.catalog.position = 5_680_000
+    await engine.accept("stopped", {**later, "watch_source_ids": ["playback:1"]}, "stop", when)
+    for _ in range(8):
+        tick(clock, 1900)
+        await deliver(engine, store, clock)
+    assert not watched(requests)
+    assert not (await engine.ledger(0)).get("rewatches")
+
+
+async def test_outage_recovery_ignores_a_new_viewing_already_in_progress(rewatch):
+    engine, store, clock, requests, event = await rewatch()
+    when = tick(clock, 60)
+    engine.catalog.finish(event, when, "playback:1")
+    engine.catalog.down = True
+    stop = {**event, "position_ms": 0, "watch_source_ids": ["playback:1"]}
+    await engine.accept("stopped", stop, "stop", when)
+    await engine.accept("started", {**event, "position_ms": 0}, "again", tick(clock, 5))
+    await engine.accept(
+        "progress", {**event, "position_ms": 600_000}, "again-tick", tick(clock, 600)
+    )
+    engine.catalog.down, engine.catalog.position = False, 600_000
+    await deliver(engine, store, clock)
+    assert len(watched(requests)) == 1
+    assert json.loads(watched(requests)[0].content)["movies"][0]["watched_at"][:16] == when[:16]
