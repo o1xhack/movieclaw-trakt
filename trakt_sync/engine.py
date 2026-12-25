@@ -24,6 +24,12 @@ from .policy import (
 )
 from .recovery import LocalStateError, Recovery
 
+# MovieClaw closes a silent player after five minutes; look at its catalog just after that.
+REWATCH_SETTLE = 360
+REWATCH_RETRY = 1800
+REWATCH_WINDOW = 10800
+MAX_UNIT = 2**31 - 1
+
 
 class DeliveryEvicted(Exception):
     """Capacity trimming removed the job before its request was sent."""
@@ -31,11 +37,20 @@ class DeliveryEvicted(Exception):
 
 class Engine(ActivityLog, Recovery):
     def __init__(
-        self, store, client, health, logger, *, enabled=True, clock=time.time, resolver=None
+        self,
+        store,
+        client,
+        health,
+        logger,
+        *,
+        enabled=True,
+        clock=time.time,
+        resolver=None,
+        catalog=None,
     ):
         self.store, self.client, self.health, self.log = store, client, health, logger
         self.enabled, self.clock = enabled, clock
-        self.resolver = resolver
+        self.resolver, self.catalog = resolver, catalog
         self.locks = defaultdict(asyncio.Lock)
         self.rotated = {}
         self.wake = asyncio.Event()
@@ -416,6 +431,8 @@ class Engine(ActivityLog, Recovery):
         )
         for cleanup in ledger.get("watching_cleanups", {}).values():
             deadlines.append(cleanup["next_at"])
+        for check in ledger.get("rewatches", {}).values():
+            deadlines.append(check["next_at"])
         if deadlines:
             await self.set(
                 member,
@@ -433,6 +450,7 @@ class Engine(ActivityLog, Recovery):
         ledger.pop("live_watching", None)
         ledger.pop("unconfirmed_start", None)
         ledger.pop("watching_cleanups", None)
+        ledger.pop("rewatches", None)
         ledger.update(
             queue=[],
             failed=[],
@@ -839,6 +857,114 @@ class Engine(ActivityLog, Recovery):
             }
         await self.save_ledger(member, ledger)
 
+    async def finished_viewings(self, event, *, source_ids=(), since=None):
+        """Viewings of this title that MovieClaw's own catalog counts as watched through."""
+        media, unit = event["media"], event.get("unit")
+        target = (media["id"], unit["season"], unit["episode"]) if unit else (media["id"], 0, 0)
+        # The catalog cursor is exclusive, so start right before this one movie or episode.
+        cursor = (
+            f"{target[0]}:{target[1]}:{target[2] - 1}"
+            if unit
+            else f"{target[0] - 1}:{MAX_UNIT}:{MAX_UNIT}"
+        )
+        page = await self.catalog({"member_id": event["member_id"], "cursor": cursor, "limit": 1})
+        return [
+            watch
+            for row in page["items"]
+            if (row["media"]["id"], row["season"], row["episode"]) == target
+            for watch in row["watches"]
+            if watch["basis"] == "playback"
+            and (
+                set(source_ids) & set(watch["source_ids"])
+                if source_ids
+                else timestamp(watch["watched_at"]) >= since
+            )
+        ]
+
+    async def source_known(self, member, generation, item, source_ids):
+        return await self.source_delivery(member, generation, item, source_ids) in {
+            "sent",
+            "minute_merged",
+        } or await self.source_pending(member, generation, source_ids)
+
+    async def finished_rewatch(self, member, generation, item, event, state):
+        """MovieClaw announces completion only when a title turns watched, so never on a rewatch.
+
+        Past the member's completion rule it clears the resume position of a watched title. It
+        also does so below 5%, so its catalog has to confirm that this viewing was finished.
+        """
+        source_ids = self.source_ids(event.get("watch_source_ids"))
+        if (
+            not self.catalog
+            or not source_ids
+            or event.get("played") is not True
+            or event.get("position_ms") != 0
+            or await self.source_known(member, generation, item, source_ids)
+        ):
+            return False
+        if (
+            state.get("session")
+            and not state.get("closed")
+            and await self.has_newer_watch(
+                member, generation, item, event["media"]["id"], iso_time(state["at"])
+            )
+        ):
+            return False  # Marked watched by hand during this same viewing.
+        return bool(await self.finished_viewings(event, source_ids=source_ids))
+
+    def check_rewatch_later(self, ledger, key, event, at):
+        media = event["media"]
+        checks = ledger.setdefault("rewatches", {})
+        checks[key] = {
+            "event": {
+                "member_id": event["member_id"],
+                "media": {
+                    **{k: media.get(k) for k in ("id", "kind", "tmdb_id", "imdb_id")},
+                    "title": str(media.get("title") or "")[:80],
+                },
+                "unit": event.get("unit"),
+                "file_id": event.get("file_id"),
+                "client": {"device_id": (event.get("client") or {}).get("device_id")},
+            },
+            "at": at,
+            "next_at": self.clock() + REWATCH_SETTLE,
+        }
+        ledger["rewatches"] = dict(list(checks.items())[-8:])
+
+    async def check_rewatches(self, member):
+        """Finish rewatches whose stop never arrived or could not be confirmed at the time."""
+        for key, check in (await self.ledger(member)).get("rewatches", {}).items():
+            if check["next_at"] > self.clock():
+                continue
+            event = check["event"]
+            try:
+                # The viewing log is stamped moments before its event.
+                watches = await self.finished_viewings(event, since=check["at"] - 5)
+            except (OpsError, OSError):
+                watches = []
+            for watch in watches:
+                async with self.locks[member]:
+                    account = await self.get(member, "account", {})
+                    known = await self.source_known(
+                        member, account.get("generation"), identity(event), watch["source_ids"]
+                    )
+                if not known:
+                    await self.accept(
+                        "completed",
+                        {**event, "watch_source_ids": watch["source_ids"]},
+                        f"rewatch:{watch['id']}",
+                        watch["watched_at"],
+                    )
+            async with self.locks[member]:
+                ledger = await self.ledger(member)
+                if ledger.get("rewatches", {}).get(key) != check:
+                    continue
+                if watches or self.clock() - check["at"] > REWATCH_WINDOW:
+                    ledger["rewatches"].pop(key)
+                else:
+                    ledger["rewatches"][key]["next_at"] = self.clock() + REWATCH_RETRY
+                await self.save_ledger(member, ledger)
+
     async def accept(self, kind, event, event_id, occurred_at):
         member = event.get("member_id")
         if not self.enabled or not isinstance(member, int) or member < 0:
@@ -867,9 +993,24 @@ class Engine(ActivityLog, Recovery):
                 return
             report_watching = await self.get(member, "report_watching", False)
             item, rate = identity(event), progress(event)
+            at = timestamp(occurred_at)
+            key = session_key(event)
+            state = ledger["sessions"].get(key, {})
             completed = kind == "completed" or (
                 kind == "stopped" and event.get("completed") is True
             )
+            if kind == "stopped" and item and not completed:
+                try:
+                    completed = await self.finished_rewatch(
+                        member, account["generation"], item, event, state
+                    )
+                except (OpsError, OSError):
+                    # One member's lookup must not hold up the shared durable consumer.
+                    self.check_rewatch_later(ledger, key, event, at)
+                if completed and at >= state.get("at", 0):
+                    # A new viewing, even if its start never arrived after the last finish.
+                    state.pop("closed", None)
+                    state.pop("terminal_at", None)
             if completed:
                 # MovieClaw 看完后清零续播点；完成事件才是事实，不能把它算成 0%。
                 rate = 100.0
@@ -877,7 +1018,6 @@ class Engine(ActivityLog, Recovery):
                 # 看完只由 MovieClaw 按成员设置（百分比或片尾）判定。Trakt 会把 80% 以上的
                 # stop 记为已看，所以未完成的进度不能越过这条线。
                 rate = min(rate, 79.9)
-            at = timestamp(occurred_at)
             if at > self.clock() + 60:
                 return
             if item and await self.superseded_by_unwatch(
@@ -893,8 +1033,6 @@ class Engine(ActivityLog, Recovery):
                         reason="较新的手动取消已看已覆盖此播放记录",
                     )
                 return
-            key = session_key(event)
-            state = ledger["sessions"].get(key, {})
             stale = self.clock() - at > 300
             request = None
             local_completion = bool(event.get("viewing_id")) and completed
@@ -927,6 +1065,11 @@ class Engine(ActivityLog, Recovery):
                     traveled = position - state.get("sample_position", position)
                     if elapsed < 0:
                         return
+                    if self.catalog and event.get("played") is True and position == 0:
+                        if state.get("sample_position", 0) > 0:
+                            self.check_rewatch_later(ledger, key, event, at)
+                        elif key in ledger.get("rewatches", {}):
+                            ledger["rewatches"][key]["next_at"] = self.clock() + REWATCH_SETTLE
                     state.update(sample_at=at, sample_position=position)
                     if live.get("key") == key:
                         live["progress"] = rate
@@ -1692,6 +1835,7 @@ class Engine(ActivityLog, Recovery):
                 continue
             try:
                 await self.drain(member)
+                await self.check_rewatches(member)
                 self.delivery_failures.pop(member, None)
             except asyncio.CancelledError:
                 raise

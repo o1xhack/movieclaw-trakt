@@ -19,6 +19,7 @@ def build(output):
             "README.en.md",
             "docs/technical-notes.zh-CN.md",
             "docs/technical-notes.en.md",
+            "docs/sync-rules.zh-CN.md",
             "docs/sync-workflow.zh-CN.md",
             "docs/trakt-time-contract.zh-CN.md",
             "LICENSE",
