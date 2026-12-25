@@ -263,3 +263,19 @@ async def test_marking_watched_during_the_viewing_is_not_counted_again(rewatch):
     await engine.accept("stopped", stop, "stop", when)
     await deliver(engine, store, clock)
     assert not watched(requests)
+
+
+async def test_queued_partial_stop_does_not_hide_the_finish_of_the_same_viewing(rewatch):
+    engine, store, clock, requests, event = await rewatch(report_watching=True)
+    await engine.accept("started", {**event, "position_ms": 0}, "start", tick(clock, 1))
+    await deliver(engine, store, clock)
+    # Trakt is backing off, so the unfinished part is still queued when the viewer finishes.
+    half = {**event, "position_ms": 3_000_000, "watch_source_ids": ["playback:1"]}
+    await engine.accept("stopped", half, "half", tick(clock, 3000))
+    await engine.accept("started", {**event, "position_ms": 3_000_000}, "resume", tick(clock, 5))
+    when = tick(clock, 60)
+    engine.catalog.finish(event, when, "playback:1", "playback:2")
+    done = {**event, "position_ms": 0, "watch_source_ids": ["playback:1", "playback:2"]}
+    await engine.accept("stopped", done, "done", when)
+    await deliver(engine, store, clock)
+    assert len(watched(requests)) == 1

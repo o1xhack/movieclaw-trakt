@@ -318,13 +318,14 @@ class Engine(ActivityLog, Recovery):
                 value,
             )
 
-    async def source_pending(self, member, generation, source_ids):
+    async def source_pending(self, member, generation, source_ids, *, finished_only=False):
         source_ids = set(self.source_ids(source_ids))
         if not source_ids:
             return False
         ledger = await self.ledger(member)
         return any(
             j["generation"] == generation
+            and (self.finished(j) or not finished_only)
             and source_ids.intersection(j.get("source", {}).get("watch_ids", []))
             for j in [*ledger["queue"], *ledger.get("failed", [])]
         )
@@ -885,7 +886,7 @@ class Engine(ActivityLog, Recovery):
         return await self.source_delivery(member, generation, item, source_ids) in {
             "sent",
             "minute_merged",
-        } or await self.source_pending(member, generation, source_ids)
+        } or await self.source_pending(member, generation, source_ids, finished_only=True)
 
     async def finished_rewatch(self, member, generation, item, event, state):
         """MovieClaw announces completion only when a title turns watched, so never on a rewatch.

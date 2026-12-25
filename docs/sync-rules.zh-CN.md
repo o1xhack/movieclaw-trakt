@@ -83,6 +83,7 @@ MovieClaw 只在「未看变成已看」的那一刻发完成信号。已经是�
 | 先导入旧记录，再在 MovieClaw 看完（真实服务端） | `test_real_rewatch_of_an_imported_title_is_sent_once` |
 | 第一次看完后的片尾停止不多记 | `test_first_finish_is_not_repeated_by_its_own_stop_after_the_credits` |
 | 换设备续播算一次 | `test_rewatch_resumed_on_another_device_is_one_viewing` |
+| 中途停下的进度还在排队时看完，仍记一条 | `test_queued_partial_stop_does_not_hide_the_finish_of_the_same_viewing` |
 | 延迟重投保留原时间 | `test_late_rewatch_stop_without_a_start_keeps_its_time`、`test_old_event_preserves_actual_watched_at` |
 | 没收到停止事件 | `test_rewatch_without_a_stop_follows_the_catalog` |
 | 目录读不到时不阻塞、不丢失 | `test_catalog_outage_does_not_block_events_or_lose_the_rewatch` |
