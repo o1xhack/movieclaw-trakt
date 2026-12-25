@@ -963,6 +963,7 @@ class Engine(ActivityLog, Recovery):
                         {**event, "watch_source_ids": watch["source_ids"]},
                         f"rewatch:{watch['id']}",
                         watch["watched_at"],
+                        deferred=(key, check),
                     )
             async with self.locks[member]:
                 ledger = await self.ledger(member)
@@ -974,7 +975,7 @@ class Engine(ActivityLog, Recovery):
                     ledger["rewatches"][key]["next_at"] = self.clock() + REWATCH_RETRY
                 await self.save_ledger(member, ledger)
 
-    async def accept(self, kind, event, event_id, occurred_at):
+    async def accept(self, kind, event, event_id, occurred_at, *, deferred=None):
         member = event.get("member_id")
         if not self.enabled or not isinstance(member, int) or member < 0:
             return
@@ -1000,6 +1001,8 @@ class Engine(ActivityLog, Recovery):
                 return
             if event_id in ledger["seen"]:
                 return
+            if deferred and ledger.get("rewatches", {}).get(deferred[0]) != deferred[1]:
+                return  # Playback moved on while the catalog was being read.
             report_watching = await self.get(member, "report_watching", False)
             item, rate = identity(event), progress(event)
             at = timestamp(occurred_at)

@@ -341,3 +341,24 @@ async def test_outage_keeps_every_viewing_of_the_same_title(rewatch, second_fini
         await deliver(engine, store, clock)
     assert len(watched(requests)) == 1 + second_finished
     assert not (await engine.ledger(0)).get("rewatches")
+
+
+async def test_playback_moving_on_during_the_lookup_cancels_the_check(rewatch):
+    engine, store, clock, requests, event = await rewatch()
+    await engine.accept("started", {**event, "position_ms": 0}, "start", tick(clock, 1))
+    for n, position in enumerate((5_680_000, 0)):
+        when = tick(clock, 30)
+        await engine.accept("progress", {**event, "position_ms": position}, f"p{n}", when)
+    engine.catalog.finish(event, when, "playback:1")
+    tick(clock, 400)
+    lookup = engine.catalog
+
+    async def slow(query):
+        page = await lookup(query)
+        moved = {**event, "position_ms": 900_000}
+        await engine.accept("progress", moved, "moved", iso_time(clock[0]))
+        return page
+
+    engine.catalog = slow
+    await deliver(engine, store, clock)
+    assert lookup.calls and not watched(requests)
