@@ -316,11 +316,12 @@ def test_real_rewatch_of_an_imported_title_is_sent_once(host, monkeypatch):
             }
             await engine.set(0, "account", account, secret=True)
 
-            async def watch(until):
-                """Play from the start to a position in seconds, then deliver every new event."""
+            async def watch(until, *, via=None):
+                """Play to a position in seconds, then stop and deliver every new event."""
+                via = until // 2 if via is None else via
                 clock[0] += timedelta(hours=4)
-                for event, position in (("start", 0), ("progress", until // 2), ("stop", until)):
-                    clock[0] += timedelta(seconds=until // 2 if position else 1)
+                for event, position in (("start", 0), ("progress", via), ("stop", until)):
+                    clock[0] += timedelta(seconds=max(via, until - via) if event != "start" else 1)
                     r = await web.post(
                         "/api/v1/playback/progress",
                         json={
@@ -376,6 +377,8 @@ def test_real_rewatch_of_an_imported_title_is_sent_once(host, monkeypatch):
                 assert await watch(20) == (only_stop, 1)
                 if custom_rule:
                     assert await watch(558) == (only_stop, 1)  # 93% under a 95% rule
+                    # 93%, then back to the start before stopping: the host logs where it ended.
+                    assert await watch(5, via=558) == (only_stop, 1)
                 assert await watch(590) == (only_stop, 2)
             finally:
                 for fn in cleanup:
