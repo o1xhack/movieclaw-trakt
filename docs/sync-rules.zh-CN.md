@@ -86,7 +86,7 @@ MovieClaw 只在「未看变成已看」的那一刻发完成信号。已经是�
 | 中途停下的进度还在排队时看完，仍记一条 | `test_queued_partial_stop_does_not_hide_the_finish_of_the_same_viewing` |
 | 延迟重投保留原时间 | `test_late_rewatch_stop_without_a_start_keeps_its_time`、`test_old_event_preserves_actual_watched_at` |
 | 没收到停止事件 | `test_rewatch_without_a_stop_follows_the_catalog`、`test_going_back_to_the_start_then_stopping_early_is_not_recorded` |
-| 目录读不到时不阻塞、不丢失 | `test_catalog_outage_does_not_block_events_or_lose_the_rewatch`、`test_outage_recovery_ignores_a_new_viewing_already_in_progress` |
+| 目录读不到时不阻塞、不丢失 | `test_catalog_outage_does_not_block_events_or_lose_the_rewatch`、`test_outage_recovery_ignores_a_new_viewing_already_in_progress`、`test_outage_keeps_every_viewing_of_the_same_title` |
 | 播放途中手动标记已看，不重复记 | `test_marking_watched_during_the_viewing_is_not_counted_again` |
 | 没收到开始事件 | `test_movement_without_an_initial_start_opens_a_single_scrobble`、`test_missing_start_recovers_after_an_abandoned_title_or_same_title_stop` |
 | 中途停下和续播 | `test_pause_stop_below_threshold_does_not_create_history` |

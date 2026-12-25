@@ -320,3 +320,24 @@ async def test_outage_recovery_ignores_a_new_viewing_already_in_progress(rewatch
     await deliver(engine, store, clock)
     assert len(watched(requests)) == 1
     assert json.loads(watched(requests)[0].content)["movies"][0]["watched_at"][:16] == when[:16]
+
+
+@pytest.mark.parametrize("second_finished", [True, False])
+async def test_outage_keeps_every_viewing_of_the_same_title(rewatch, second_finished):
+    engine, store, clock, requests, event = await rewatch()
+    engine.catalog.down = True
+    for number in (1, 2):
+        await engine.accept(
+            "started", {**event, "position_ms": 0}, f"start-{number}", tick(clock, 60)
+        )
+        when = tick(clock, 120)
+        if number == 1 or second_finished:
+            engine.catalog.finish(event, when, f"playback:{number}")
+        stop = {**event, "position_ms": 0, "watch_source_ids": [f"playback:{number}"]}
+        await engine.accept("stopped", stop, f"stop-{number}", when)
+    engine.catalog.down = False
+    for _ in range(8):
+        tick(clock, 1900)
+        await deliver(engine, store, clock)
+    assert len(watched(requests)) == 1 + second_finished
+    assert not (await engine.ledger(0)).get("rewatches")

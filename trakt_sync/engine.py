@@ -918,8 +918,10 @@ class Engine(ActivityLog, Recovery):
 
     def check_rewatch_later(self, ledger, key, event, at):
         media = event["media"]
+        source_ids = self.source_ids(event.get("watch_source_ids"))
         checks = ledger.setdefault("rewatches", {})
-        checks[key] = {
+        # A stop names its viewing; without one, only the playback session is known.
+        checks[source_ids[-1] if source_ids else key] = {
             "event": {
                 "member_id": event["member_id"],
                 "media": {
@@ -930,11 +932,11 @@ class Engine(ActivityLog, Recovery):
                 "file_id": event.get("file_id"),
                 "client": {"device_id": (event.get("client") or {}).get("device_id")},
             },
-            "source_ids": self.source_ids(event.get("watch_source_ids")),
+            "source_ids": source_ids,
             "at": at,
             "next_at": self.clock() + REWATCH_SETTLE,
         }
-        ledger["rewatches"] = dict(list(checks.items())[-8:])
+        ledger["rewatches"] = dict(list(checks.items())[-16:])
 
     async def check_rewatches(self, member):
         """Finish rewatches whose stop never arrived or could not be confirmed at the time."""
@@ -1007,12 +1009,7 @@ class Engine(ActivityLog, Recovery):
                 kind == "stopped" and event.get("completed") is True
             )
             pending = ledger.get("rewatches", {}).get(key)
-            if (
-                pending
-                and not pending["source_ids"]
-                and (event.get("position_ms") or 0) > 0
-                and at >= pending["at"]
-            ):
+            if pending and (event.get("position_ms") or 0) > 0 and at >= pending["at"]:
                 # Playback moved on, so the cleared position was a seek back to the start.
                 pending = None
                 ledger["rewatches"].pop(key)
